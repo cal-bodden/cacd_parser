@@ -30,6 +30,7 @@ INDEX_DIR = Path.home() / ".cache" / "cacd_vault_index"
 EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 CHUNK_MAX_CHARS = 3000
 CHUNK_MIN_CHARS = 50
+DOCTOR_SAMPLE_SIZE = 5
 
 # Mapeamento pasta do vault → disciplina canônica (mesmo nome do parser)
 FOLDER_TO_DISCIPLINE = {
@@ -53,6 +54,7 @@ FOLDER_TO_DISCIPLINE = {
 @dataclass
 class Chunk:
     content: str
+    indexed_text: str       # texto enriquecido usado para embedding
     source_file: str        # caminho relativo ao vault
     section_title: str      # título da seção (## ou #)
     discipline: str         # disciplina canônica
@@ -95,6 +97,25 @@ def clean_obsidian_syntax(text: str) -> str:
     # Remove callouts vazios
     text = re.sub(r"^>\s*\[!.*?\]\s*$", "", text, flags=re.MULTILINE)
     return text.strip()
+
+
+def build_indexed_text(
+    source_file: str,
+    section_title: str,
+    discipline: str,
+    theme_path: str,
+    content: str,
+) -> str:
+    """Monta um texto enriquecido para melhorar a recuperação semântica."""
+    header_parts = [
+        f"Disciplina: {discipline}",
+        f"Arquivo: {source_file}",
+        f"Seção: {section_title}",
+    ]
+    if theme_path:
+        header_parts.append(f"Tema: {theme_path}")
+    header = "\n".join(header_parts)
+    return f"{header}\n\n{content}".strip()
 
 
 def split_into_sections(text: str) -> list[tuple[str, str]]:
@@ -180,9 +201,16 @@ def chunk_file(file_path: Path, vault_dir: Path) -> list[Chunk]:
             if len(sub) < CHUNK_MIN_CHARS:
                 continue
             suffix = f" (parte {i + 1})" if len(sub_chunks) > 1 else ""
-            content_hash = hashlib.md5(sub.encode()).hexdigest()
+            content_hash = hashlib.md5((str(rel_path) + title + sub).encode()).hexdigest()
             chunks.append(Chunk(
                 content=sub,
+                indexed_text=build_indexed_text(
+                    source_file=str(rel_path),
+                    section_title=f"{title}{suffix}",
+                    discipline=discipline,
+                    theme_path=theme_path,
+                    content=sub,
+                ),
                 source_file=str(rel_path),
                 section_title=f"{title}{suffix}",
                 discipline=discipline,
@@ -203,7 +231,6 @@ def get_chroma_client(index_dir: Path) -> chromadb.ClientAPI:
 
 def get_or_create_collection(
     client: chromadb.ClientAPI,
-    model: SentenceTransformer,
 ) -> chromadb.Collection:
     """Obtém ou cria a collection do vault."""
     return client.get_or_create_collection(
@@ -224,6 +251,117 @@ def save_file_registry(index_dir: Path, registry: dict[str, float]):
     """Salva registro de arquivos indexados."""
     registry_path = index_dir / "file_registry.json"
     registry_path.write_text(json.dumps(registry, ensure_ascii=False, indent=2))
+
+
+def get_collection_count(collection: chromadb.Collection) -> int:
+    """Obtém total da collection, tolerando falhas do backend."""
+    try:
+        return collection.count()
+    except Exception:
+        return -1
+
+
+def resolve_max_batch_size(client: chromadb.ClientAPI, default: int = 512) -> int:
+    """Descobre o batch size suportado pelo backend do Chroma."""
+    if hasattr(client, "get_max_batch_size"):
+        try:
+            value = client.get_max_batch_size()
+            if isinstance(value, int) and value > 0:
+                return value
+        except Exception:
+            pass
+
+    value = getattr(client, "max_batch_size", None)
+    if isinstance(value, int) and value > 0:
+        return value
+
+    return default
+
+
+def flush_pending_batch(
+    collection: chromadb.Collection,
+    pending_ids: list[str],
+    pending_docs: list[str],
+    pending_embeds: list[list[float]],
+    pending_metas: list[dict],
+    max_batch_size: int,
+) -> int:
+    """Persiste os itens pendentes em sublotes compatíveis com o backend."""
+    added = 0
+    while pending_ids:
+        current_size = min(len(pending_ids), max_batch_size)
+        collection.add(
+            ids=pending_ids[:current_size],
+            documents=pending_docs[:current_size],
+            embeddings=pending_embeds[:current_size],
+            metadatas=pending_metas[:current_size],
+        )
+        del pending_ids[:current_size]
+        del pending_docs[:current_size]
+        del pending_embeds[:current_size]
+        del pending_metas[:current_size]
+        added += current_size
+    return added
+
+
+def inspect_index(index_dir: Path = INDEX_DIR) -> dict:
+    """Inspeciona a saúde do índice local."""
+    report = {
+        "index_dir_exists": index_dir.exists(),
+        "registry_exists": (index_dir / "file_registry.json").exists(),
+        "collection_exists": False,
+        "collection_count": 0,
+        "sample": [],
+        "errors": [],
+    }
+
+    if not index_dir.exists():
+        report["errors"].append("Diretório do índice não existe.")
+        return report
+
+    try:
+        client = get_chroma_client(index_dir)
+        collection = client.get_collection("vault_notes")
+        report["collection_exists"] = True
+        report["collection_count"] = get_collection_count(collection)
+        sample = collection.get(limit=DOCTOR_SAMPLE_SIZE, include=["documents", "metadatas"])
+        for doc, meta in zip(sample.get("documents", []), sample.get("metadatas", [])):
+            preview = (doc or "").strip().replace("\n", " ")
+            if len(preview) > 120:
+                preview = preview[:120] + "..."
+            report["sample"].append({
+                "source_file": meta.get("source_file", "?"),
+                "section_title": meta.get("section_title", "?"),
+                "preview": preview,
+            })
+    except Exception as exc:
+        report["errors"].append(str(exc))
+
+    if report["collection_exists"] and report["collection_count"] == 0:
+        report["errors"].append("Collection existe, mas está vazia.")
+
+    if report["collection_exists"] and not report["registry_exists"]:
+        report["errors"].append("file_registry.json ausente; indexação incremental está inconsistente.")
+
+    return report
+
+
+def print_index_report(report: dict):
+    """Mostra relatório resumido da saúde do índice."""
+    print("Diagnóstico do índice")
+    print(f"  Diretório existe: {'sim' if report['index_dir_exists'] else 'não'}")
+    print(f"  file_registry.json: {'sim' if report['registry_exists'] else 'não'}")
+    print(f"  Collection vault_notes: {'sim' if report['collection_exists'] else 'não'}")
+    print(f"  Total de chunks: {report['collection_count']}")
+    if report["sample"]:
+        print("  Amostra:")
+        for item in report["sample"]:
+            print(f"    - {item['source_file']} | {item['section_title']}")
+            print(f"      {item['preview']}")
+    if report["errors"]:
+        print("  Problemas detectados:")
+        for err in report["errors"]:
+            print(f"    - {err}")
 
 
 def index_vault(
@@ -257,7 +395,7 @@ def index_vault(
         except ValueError:
             pass
 
-    collection = get_or_create_collection(client, model)
+    collection = get_or_create_collection(client)
 
     # Registro de arquivos para indexação incremental
     registry = {} if force_reindex else load_file_registry(index_dir)
@@ -273,8 +411,11 @@ def index_vault(
         "files_total": len(md_files),
         "files_indexed": 0,
         "files_skipped": 0,
+        "files_empty_after_cleaning": 0,
         "chunks_added": 0,
         "chunks_removed": 0,
+        "chunks_generated": 0,
+        "chunks_persisted_final": 0,
     }
 
     # Identifica arquivos que precisam ser (re)indexados
@@ -282,7 +423,7 @@ def index_vault(
     for f in md_files:
         rel = str(f.relative_to(vault_dir))
         mtime = f.stat().st_mtime
-        if rel in registry and registry[rel] == mtime:
+        if rel in registry and abs(registry[rel] - mtime) < 0.01:
             stats["files_skipped"] += 1
             continue
         files_to_index.append((f, rel, mtime))
@@ -310,11 +451,13 @@ def index_vault(
     print()
 
     # Processa arquivos
-    batch_size = 64
+    max_batch_size = resolve_max_batch_size(client)
+    print(f"Batch size efetivo do Chroma: {max_batch_size}")
     pending_ids = []
     pending_docs = []
     pending_embeds = []
     pending_metas = []
+    pending_ids_set = set()
 
     for i, (file_path, rel, mtime) in enumerate(files_to_index, 1):
         # Remove chunks antigos deste arquivo (re-indexação)
@@ -326,14 +469,20 @@ def index_vault(
         chunks = chunk_file(file_path, vault_dir)
         if not chunks:
             registry[rel] = mtime
+            stats["files_empty_after_cleaning"] += 1
             continue
 
         # Gera embeddings para os chunks deste arquivo
-        texts = [c.content for c in chunks]
+        stats["chunks_generated"] += len(chunks)
+        texts = [c.indexed_text for c in chunks]
         embeddings = model.encode(texts, show_progress_bar=False).tolist()
 
         for j, (chunk, emb) in enumerate(zip(chunks, embeddings)):
             doc_id = f"{chunk.content_hash}_{j}"
+            if doc_id in pending_ids_set:
+                continue  # Evita DuplicateIDError no mesmo batch
+
+            pending_ids_set.add(doc_id)
             pending_ids.append(doc_id)
             pending_docs.append(chunk.content)
             pending_embeds.append(emb)
@@ -344,16 +493,17 @@ def index_vault(
                 "theme_path": chunk.theme_path,
             })
 
-        # Flush em batches
-        if len(pending_ids) >= batch_size:
-            collection.add(
-                ids=pending_ids,
-                documents=pending_docs,
-                embeddings=pending_embeds,
-                metadatas=pending_metas,
+        # Flush em sublotes compatíveis com o backend
+        if len(pending_ids) >= max_batch_size:
+            stats["chunks_added"] += flush_pending_batch(
+                collection=collection,
+                pending_ids=pending_ids,
+                pending_docs=pending_docs,
+                pending_embeds=pending_embeds,
+                pending_metas=pending_metas,
+                max_batch_size=max_batch_size,
             )
-            stats["chunks_added"] += len(pending_ids)
-            pending_ids, pending_docs, pending_embeds, pending_metas = [], [], [], []
+            pending_ids_set.clear()
 
         registry[rel] = mtime
         stats["files_indexed"] += 1
@@ -363,23 +513,32 @@ def index_vault(
 
     # Flush restante
     if pending_ids:
-        collection.add(
-            ids=pending_ids,
-            documents=pending_docs,
-            embeddings=pending_embeds,
-            metadatas=pending_metas,
+        stats["chunks_added"] += flush_pending_batch(
+            collection=collection,
+            pending_ids=pending_ids,
+            pending_docs=pending_docs,
+            pending_embeds=pending_embeds,
+            pending_metas=pending_metas,
+            max_batch_size=max_batch_size,
         )
-        stats["chunks_added"] += len(pending_ids)
 
     save_file_registry(index_dir, registry)
+    stats["chunks_persisted_final"] = get_collection_count(collection)
 
     print()
     print(f"Indexação concluída:")
     print(f"  Arquivos indexados: {stats['files_indexed']}")
     print(f"  Arquivos inalterados: {stats['files_skipped']}")
+    print(f"  Arquivos sem conteúdo útil: {stats['files_empty_after_cleaning']}")
+    print(f"  Chunks gerados: {stats['chunks_generated']}")
     print(f"  Chunks adicionados: {stats['chunks_added']}")
     print(f"  Chunks removidos: {stats['chunks_removed']}")
-    print(f"  Total no índice: {collection.count()}")
+    print(f"  Total no índice: {stats['chunks_persisted_final']}")
+
+    if stats["chunks_generated"] > 0 and stats["chunks_persisted_final"] == 0:
+        raise RuntimeError(
+            "Indexação terminou sem persistir chunks. O índice ficou vazio; verifique dependências e backend do ChromaDB."
+        )
 
     return stats
 
@@ -435,6 +594,10 @@ def main():
         help="Mostra estatísticas do índice",
     )
     parser.add_argument(
+        "--doctor", action="store_true",
+        help="Valida a saúde do índice e mostra uma amostra do conteúdo indexado",
+    )
+    parser.add_argument(
         "--vault-dir", type=Path, default=VAULT_DIR,
         help=f"Diretório do vault (padrão: {VAULT_DIR})",
     )
@@ -444,16 +607,24 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.doctor:
+        print_index_report(inspect_index(args.index_dir))
+        return
+
     if args.stats:
         show_stats(args.index_dir)
         return
 
     start = time.time()
-    index_vault(
-        vault_dir=args.vault_dir,
-        index_dir=args.index_dir,
-        force_reindex=args.reindex,
-    )
+    try:
+        index_vault(
+            vault_dir=args.vault_dir,
+            index_dir=args.index_dir,
+            force_reindex=args.reindex,
+        )
+    except RuntimeError as exc:
+        print(f"Erro: {exc}", file=sys.stderr)
+        sys.exit(1)
     elapsed = time.time() - start
     print(f"\nTempo total: {elapsed:.1f}s")
 
