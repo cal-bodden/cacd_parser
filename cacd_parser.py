@@ -12,6 +12,7 @@ Usage:
 import os
 import re
 import sys
+from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -22,23 +23,48 @@ import pymupdf
 PROVAS_DIR = Path("/home/cal/CACD/Provas")
 OUTPUT_DIR = PROVAS_DIR / "md"
 
-# Mapping: (exam_filename, turno) → gabarito_filename
-EXAM_MAP = [
-    ("TPS_2017_-_Caderno_manhã.pdf",             "TPS2017_Gab.pdf",  2017, "Manhã"),
-    ("TPS 2017 - Caderno tarde.pdf",             "TPS2017_Gab.pdf",  2017, "Tarde"),
-    ("TPS_2018_-_Caderno_manhã.pdf",             "TPS2018_Gab.pdf",  2018, "Manhã"),
-    ("TPS 2018 - Caderno tarde.pdf",             "TPS2018_Gab.pdf",  2018, "Tarde"),
-    ("TPS 2019 - Caderno manhã (Tipo A).pdf",    "TPS2019_Gab.pdf",  2019, "Manhã"),
-    ("TPS 2019 - Caderno tarde (Tipo A).pdf",    "TPS2019_Gab.pdf",  2019, "Tarde"),
-    ("TPS 2020 - Caderno manhã (Tipo A).pdf",    "TPS2020_Gab.pdf",  2020, "Manhã"),
-    ("TPS 2020 - Caderno tarde (Tipo A).pdf",    "TPS2020_Gab.pdf",  2020, "Tarde"),
-    ("TPS 2022 - Caderno manhã (Tipo A).pdf",    "TPS2022_Gab.pdf",  2022, "Manhã"),
-    ("TPS 2022 - Caderno tarde (Tipo A).pdf",    "TPS2022_Gab.pdf",  2022, "Tarde"),
-    ("TPS 2023 - Caderno manhã (Tipo A).pdf",    "TPS2023_Gab.pdf",  2023, "Manhã"),
-    ("TPS 2023 - Caderno tarde (Tipo A).pdf",    "TPS2023_Gab.pdf",  2023, "Tarde"),
-    ("TPS 2024 - Caderno Manhã.pdf",             "TPS 2024_Gab.pdf", 2024, "Manhã"),
-    ("TPS 2024 - Caderno Tarde.pdf",             "TPS 2024_Gab.pdf", 2024, "Tarde"),
-]
+def discover_exams(provas_dir: Path) -> list[tuple[str, str | None, int, str]]:
+    """Discover PDF exams and gabaritos automatically using regex."""
+    provas = []
+    gabaritos = []
+
+    prova_pattern = re.compile(r"TPS.*?(\d{4}).*?caderno.*?(manh[ãa]|tarde)", re.IGNORECASE)
+    gab_pattern = re.compile(r"TPS.*?(\d{4}).*?gab", re.IGNORECASE)
+
+    for f in provas_dir.glob("*.pdf"):
+        name = f.name
+        
+        # Check if it's a prova
+        p_match = prova_pattern.search(name)
+        if p_match:
+            year = int(p_match.group(1))
+            turno = p_match.group(2).capitalize()
+            if turno.lower() == "manha":
+                turno = "Manhã"
+            provas.append((year, turno, name))
+            continue
+            
+        # Check if it's a gabarito
+        g_match = gab_pattern.search(name)
+        if g_match:
+            year = int(g_match.group(1))
+            gabaritos.append((year, name))
+
+    # Group gabaritos by year
+    gab_by_year = {}
+    for y, g_name in gabaritos:
+        gab_by_year.setdefault(y, []).append(g_name)
+
+    # Sort gabaritos to prefer gab2/definitivo
+    for y in gab_by_year:
+        gab_by_year[y].sort(key=lambda x: "2" in x or "definitivo" in x.lower(), reverse=True)
+
+    results = []
+    for y, t, p_name in sorted(provas):
+        g_name = gab_by_year.get(y, [None])[0]
+        results.append((p_name, g_name, y, t))
+
+    return results
 
 # Discipline detection patterns (order matters — first match wins)
 DISCIPLINE_PATTERNS = [
@@ -298,21 +324,28 @@ def parse_exam(full_text: str, year: int, turno: str) -> list[Question]:
     # Build discipline map from section headers only (not body text)
     discipline_map = build_discipline_map(text)
 
+    last_item_end = 0
+
     for idx, match in enumerate(matches):
         q_num = int(match.group(1))
-        q_start = match.end()
-        q_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
 
-        q_text = text[q_start:q_end].strip()
+        # The block starts right after the last item of the previous question
+        block_start = last_item_end
+        # The block ends exactly where the NEXT question begins (or EOF).
+        block_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
 
-        # Determine discipline: use the last header that appeared before
-        # (or within) this question's text range
+        block_text = text[block_start:block_end]
+
+        # Determine discipline using the question marker position
         for pos, disc in discipline_map:
-            if pos < q_end:
+            if pos < match.start():
                 current_discipline = disc
 
         # Parse question text into context + items
-        context, items, warnings = parse_question_body(q_text, q_num)
+        context, items, warnings, local_end = parse_question_body(block_text, q_num)
+
+        # Update absolute position where the next question's text should begin
+        last_item_end = block_start + local_end
 
         q = Question(
             number=q_num,
@@ -328,55 +361,67 @@ def parse_exam(full_text: str, year: int, turno: str) -> list[Question]:
     return questions
 
 
-def parse_question_body(q_text: str, q_num: int) -> tuple[str, list[str], list[str]]:
+def parse_question_body(block_text: str, q_num: int) -> tuple[str, list[str], list[str], int]:
     """
     Parse a question body into context (introductory text) and items.
-    Returns (context, items, warnings).
+    Returns (context, items, warnings, consumed_length).
     """
     warnings = []
 
     # Clean line numbers from the text excerpts
-    q_text = remove_line_numbers(q_text)
+    block_text = remove_line_numbers(block_text)
 
-    # Look for the "julgue" command that separates context from items
+    # Find where the QUESTÃO N marker begins within this block
+    q_marker = re.search(r'(?:^|\n)\s*(?:QUESTÃO|Questão)\s+' + str(q_num) + r'\s*\n', block_text, re.MULTILINE)
+    
+    if not q_marker:
+        # Fallback if somehow not found, consume entire block and fail gracefully
+        return "", [], [f"Questão {q_num}: marcador não encontrado no bloco"], len(block_text)
+
+    q_start = q_marker.start()
+    q_end = q_marker.end()
+
+    # The context reading text is everything before the QUESTÃO N marker
+    pre_q_text = block_text[:q_start].strip()
+    post_q_text = block_text[q_end:]
+
+    # Look for the "julgue" command that separates context from items inside the post_q_text
     julgue_pattern = re.compile(
         r'(?:julgue|Julgue)\s*\(?(?:C\s*ou\s*E|como\s+CERTO\s+ou\s+ERRADO)\)?\s*'
         r'(?:os\s+(?:itens|próximos\s+itens|seguintes\s+itens|itens\s+(?:a\s+seguir|que\s+se\s+seguem|subsequentes|abaixo)))',
         re.IGNORECASE | re.DOTALL
     )
 
-    julgue_match = julgue_pattern.search(q_text)
+    julgue_match = julgue_pattern.search(post_q_text)
 
     if julgue_match:
-        # Everything before "julgue..." is context; after is where items begin
-        # But the sentence containing "julgue" is part of the command, so we
-        # need to find the sentence start
-        julgue_pos = julgue_match.start()
-        # Find the sentence that contains "julgue" — look for the last period/newline before it
-        sentence_start = q_text.rfind('.', 0, julgue_pos)
-        if sentence_start == -1:
-            sentence_start = 0
-        else:
-            sentence_start += 1
+        sentence_start = post_q_text.rfind('.', 0, julgue_match.start())
+        sentence_start = 0 if sentence_start == -1 else sentence_start + 1
 
-        # Context is everything before the "julgue" sentence
-        context_raw = q_text[:sentence_start].strip()
-        items_text = q_text[julgue_match.end():].strip()
+        extra_context = post_q_text[:sentence_start].strip()
+        context_raw = (pre_q_text + "\n\n" + extra_context).strip()
+        
+        items_text = post_q_text[julgue_match.end():]
+        items_start_offset = julgue_match.end()
     else:
         # No "julgue" found — try to find items directly
-        # Some questions start directly with items
-        context_raw = ""
-        items_text = q_text
-        # Try to find where context ends and items begin
-        # by looking for the first standalone "1\n" preceded by a text block
-        first_item_match = re.search(r'(?:^|\n)\s*1\s*\n', items_text)
-        if first_item_match and first_item_match.start() > 50:
-            context_raw = items_text[:first_item_match.start()].strip()
-            items_text = items_text[first_item_match.start():].strip()
+        first_item_match = re.search(r'(?:^|\n)\s*1\s*\n', post_q_text)
+        # Or inline item 1 (e.g. "1 [Text]")
+        if not first_item_match:
+            first_item_match = re.search(r'(?:^|\n)\s*1\s+(?=[A-ZÀ-ÖØ-Ý])', post_q_text)
+            
+        if first_item_match and first_item_match.start() > 10:
+            extra_context = post_q_text[:first_item_match.start()].strip()
+            context_raw = (pre_q_text + "\n\n" + extra_context).strip()
+            items_text = post_q_text[first_item_match.start():]
+            items_start_offset = first_item_match.start()
+        else:
+            context_raw = (pre_q_text + "\n\n" + post_q_text).strip()
+            items_text = post_q_text
+            items_start_offset = 0
 
     # Parse items from items_text
-    # Items are numbered 1, 2, 3, 4 — each on its own line followed by item text
-    items = parse_items(items_text)
+    items, items_consumed = parse_items(items_text)
 
     # Clean context
     context = clean_context(context_raw)
@@ -389,25 +434,44 @@ def parse_question_body(q_text: str, q_num: int) -> tuple[str, list[str], list[s
         warnings.append(f"Questão {q_num}: {len(items)} itens encontrados (esperado 4)")
         items = items[:4]  # Take only first 4
 
-    return context, items, warnings
+    # The total length consumed within block_text is:
+    # the end of the marker + the start of the items + the length of the items
+    total_consumed = q_end + items_start_offset + items_consumed
+
+    return context, items, warnings, total_consumed
 
 
-def parse_items(text: str) -> list[str]:
+def parse_items(text: str) -> tuple[list[str], int]:
     """
     Parse numbered items (1, 2, 3, 4) from text.
-    Items start with a number on its own line or at the start of a line.
+    Supports two formats:
+      - Standalone number on its own line: "1\nItem text..."
+      - Inline number at start of line: "1 Item text..." (2024+ format)
+      
+    Returns a tuple of (parsed_items, consumed_length_in_text)
     """
     # Clean margin line numbers but only if > 4. Line numbers 1..4 will remain.
     text = remove_line_numbers(text)
 
-    item_pattern = re.compile(
+    # Try standalone format first (number on its own line)
+    standalone_pattern = re.compile(
         r'(?:^|\n)\s*([1-4])\s*\n',
         re.MULTILINE
     )
+    item_matches = list(standalone_pattern.finditer(text))
 
-    item_matches = list(item_pattern.finditer(text))
+    # If no standalone matches, try inline format (number at start of line followed by text)
+    inline_mode = False
     if not item_matches:
-        return []
+        inline_pattern = re.compile(
+            r'(?:^|\n)\s*([1-4])\s+(?=[A-ZÀ-ÖØ-Ý])',
+            re.MULTILINE
+        )
+        item_matches = list(inline_pattern.finditer(text))
+        inline_mode = True
+
+    if not item_matches:
+        return [], len(text)
 
     # Find monotonic increasing runs to isolate the real items from margin line numbers
     runs = []
@@ -419,7 +483,7 @@ def parse_items(text: str) -> list[str]:
         else:
             runs.append(current_run)
             current_run = [(i, match)]
-            
+
     if current_run:
         runs.append(current_run)
 
@@ -427,24 +491,42 @@ def parse_items(text: str) -> list[str]:
     best_run = max(runs[::-1], key=len) if runs else []
 
     items_by_number = {}
+    last_item_end_pos = 0
+    
     for idx_in_run, (global_idx, match) in enumerate(best_run):
         item_num = int(match.group(1))
-        
+
+        # For inline mode, item text starts right after the match (number + space)
+        # For standalone mode, item text starts after the newline following the number
         start_pos = match.end()
         end_pos = item_matches[global_idx+1].start() if global_idx + 1 < len(item_matches) else len(text)
         item_text = text[start_pos:end_pos]
-        
-        # Stop item extraction if it hits another text block (which probably belongs to the next question)
-        next_context_match = re.search(r'\n(Texto[\sA-Z0-9\-]+|GABARITOS OFICIAIS)\s*\n', item_text)
+
+        # Stop item extraction if it hits another text block (reading text for next section)
+        next_context_match = re.search(
+            r'\n(?:Texto[\sA-Z0-9\-]+|GABARITOS OFICIAIS|!FimDoTexto!)\b', 
+            item_text, re.IGNORECASE
+        )
+        # If there's an author attribution like "Internet: <...>" it usually marks the end
+        if not next_context_match:
+            source_attribution = re.search(r'\n.*?(?:Internet:|Disponível\s+em:|\(adaptado\)|\(adapted\))\s*.*?(?:\n|$)', item_text, re.IGNORECASE | re.DOTALL)
+            if source_attribution:
+                next_context_match = source_attribution
+
         if next_context_match:
             item_text = item_text[:next_context_match.start()]
-        
+            end_pos = start_pos + next_context_match.end()
+
+        # Update last consumed position based on where this item's text physically ended
+        # We need the physical position in the original text, which is maxed out
+        last_item_end_pos = max(last_item_end_pos, end_pos)
+
         # Additional cleanup
         item_text = re.sub(r'\n+', ' ', item_text)
         item_text = re.sub(r' +', ' ', item_text)
         item_text = re.sub(r'-\s+', '', item_text, flags=re.DOTALL)
         item_text = item_text.strip()
-        
+
         if item_text:
             items_by_number.setdefault(item_num, []).append(item_text)
 
@@ -453,7 +535,11 @@ def parse_items(text: str) -> list[str]:
         if num in items_by_number:
             items.append(items_by_number[num][-1])
 
-    return items
+    # If parsing somehow failed to advance, consume the whole block as fallback
+    if last_item_end_pos == 0:
+        last_item_end_pos = len(text)
+
+    return items, last_item_end_pos
 
 
 def clean_context(text: str) -> str:
@@ -719,37 +805,102 @@ def parse_gabarito_cespe_pages(doc, turno: str) -> dict[int, list[str]]:
 
 # ─── Markdown Generation ─────────────────────────────────────────────────────
 
+def _render_question_block(q: Question, gabarito: dict[int, list[str]]) -> list[str]:
+    """Render a single question as a list of Markdown lines."""
+    lines = []
+    lines.append("---")
+    lines.append(f"## Questão {q.number} — TPS {q.year} {q.turno} — {q.discipline}")
+    lines.append("")
+
+    if q.context:
+        lines.append(f"**Contexto:** {q.context}")
+        lines.append("")
+
+    for i, item in enumerate(q.items, 1):
+        lines.append(f"### Item {i}")
+        lines.append(item)
+
+        # Gabarito for this specific item
+        if q.number in gabarito and i <= len(gabarito[q.number]):
+            ans = gabarito[q.number][i - 1]
+            if ans == 'C':
+                lines.append("#### Gabarito Oficial: Certo (C)")
+            elif ans == 'E':
+                lines.append("#### Gabarito Oficial: Errado (E)")
+            else:
+                lines.append(f"#### Gabarito Oficial: {ans}")
+        else:
+            lines.append("#### Gabarito Oficial: não localizado")
+
+        lines.append("")
+
+    return lines
+
+
 def generate_markdown(questions: list[Question], gabarito: dict[int, list[str]],
                       year: int, turno: str) -> str:
     """Generate structured Markdown from parsed questions and gabarito."""
     lines = [f"# TPS {year} — {turno}\n"]
 
     for q in questions:
-        lines.append("---")
-        lines.append(f"## Questão {q.number} — TPS {year} {turno} — {q.discipline}")
-        lines.append("")
-
-        if q.context:
-            lines.append(f"**Contexto:** {q.context}")
-            lines.append("")
-
-        lines.append("**Itens:**")
-        for i, item in enumerate(q.items, 1):
-            lines.append(f"{i}. {item}")
-        lines.append("")
-
-        # Gabarito
-        if q.number in gabarito:
-            gab = gabarito[q.number]
-            gab_str = " · ".join(gab)
-            lines.append(f"**Gabarito:** {gab_str}")
-        else:
-            lines.append("**Gabarito:** não localizado")
-
-        lines.append("")
+        lines.extend(_render_question_block(q, gabarito))
 
     lines.append("---")
     return "\n".join(lines)
+
+
+def generate_by_discipline(
+    all_questions: list[Question],
+    all_gabaritos: dict[tuple[int, str], dict[int, list[str]]],
+    output_dir: Path,
+) -> None:
+    """
+    Generate one Markdown file per discipline, with questions grouped by year.
+
+    Parameters
+    ----------
+    all_questions : list[Question]
+        All questions collected across every exam processed.
+    all_gabaritos : dict[(year, turno), dict[q_num, answers]]
+        Gabarito data indexed by (year, turno) — the same keys used during
+        individual exam processing.
+    output_dir : Path
+        Root output directory.  Cadernos are saved to
+        ``output_dir / "cadernos" / "<Disciplina>.md"``.
+    """
+    cadernos_dir = output_dir / "cadernos"
+    cadernos_dir.mkdir(parents=True, exist_ok=True)
+
+    # Group questions: discipline → year → list[Question]
+    from collections import defaultdict
+    by_discipline = defaultdict(lambda: defaultdict(list))  # discipline → year → list[Question]
+    for q in all_questions:
+        by_discipline[q.discipline][q.year].append(q)
+
+    for discipline, by_year in sorted(by_discipline.items()):
+        lines: list[str] = [f"# Caderno — {discipline}\n"]
+
+        for year in sorted(by_year):
+            year_questions = sorted(by_year[year], key=lambda q: q.number)
+
+            # Collect unique turnos for this year (there may be Manhã and Tarde)
+            turnos_in_year = sorted({q.turno for q in year_questions})
+            turno_label = " / ".join(turnos_in_year)
+
+            lines.append(f"## TPS {year} — {turno_label}\n")
+
+            for q in year_questions:
+                gab_key = (q.year, q.turno)
+                gabarito = all_gabaritos.get(gab_key, {})
+                lines.extend(_render_question_block(q, gabarito))
+
+        lines.append("---")
+
+        # Sanitize filename: replace characters invalid in filenames
+        safe_name = re.sub(r'[\\/:*?"<>|]', '_', discipline)
+        out_path = cadernos_dir / f"{safe_name}.md"
+        out_path.write_text("\n".join(lines), encoding="utf-8")
+        print(f"  📚 Caderno salvo: {out_path}")
 
 
 # ─── Reporting ────────────────────────────────────────────────────────────────
@@ -757,6 +908,9 @@ def generate_markdown(questions: list[Question], gabarito: dict[int, list[str]],
 def generate_report(reports: list[ReportEntry]) -> str:
     """Generate RELATORIO.md content."""
     lines = ["# Relatório de Extração — TPS CACD\n"]
+
+    now_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    lines.append(f"**Gerado em:** {now_str}\n")
 
     total_exams = len([r for r in reports if not r.error])
     total_questions = sum(r.total_questions for r in reports)
@@ -817,9 +971,16 @@ def main():
     reports = []
     all_discipline_counts: dict[str, int] = {}
 
-    for exam_file, gab_file, year, turno in EXAM_MAP:
+    # Accumulators for the discipline-based caderno generation
+    all_questions: list[Question] = []
+    all_gabaritos: dict[tuple[int, str], dict[int, list[str]]] = {}
+
+    exam_list = discover_exams(PROVAS_DIR)
+    print(f"Encontradas {len(exam_list)} provas para processar no diretório {PROVAS_DIR}.")
+
+    for exam_file, gab_file, year, turno in exam_list:
         exam_path = PROVAS_DIR / exam_file
-        gab_path = PROVAS_DIR / gab_file
+        gab_path = PROVAS_DIR / gab_file if gab_file else None
 
         print(f"\n{'='*60}")
         print(f"Processando: {exam_file}")
@@ -860,27 +1021,31 @@ def main():
 
             # Parse gabarito
             gabarito = {}
-            if gab_path.exists():
+            if gab_path and gab_path.exists():
                 gabarito = parse_gabarito(gab_path, turno, year)
                 print(f"  Gabarito: {len(gabarito)} questões com resposta")
             else:
-                report.error = f"Gabarito não encontrado: {gab_file}"
-                print(f"  ⚠️ Gabarito não encontrado")
+                report.error = f"Gabarito não encontrado: {gab_file}" if gab_file else "Nenhum gabarito correspondente encontrado"
+                print(f"  ⚠️ {report.error}")
 
             # Check for missing gabaritos
             for q in questions:
                 if q.number not in gabarito:
                     report.questions_without_gabarito.append(q.number)
 
-            # Generate markdown
+            # Generate per-exam markdown (existing behaviour)
             md_content = generate_markdown(questions, gabarito, year, turno)
 
-            # Save
+            # Save per-exam file
             turno_clean = turno.lower().replace("ã", "a")
             out_filename = f"TPS_{year}_{turno_clean}.md"
             out_path = OUTPUT_DIR / out_filename
             out_path.write_text(md_content, encoding="utf-8")
             print(f"  ✅ Salvo: {out_path}")
+
+            # Accumulate for discipline-based cadernos
+            all_questions.extend(questions)
+            all_gabaritos[(year, turno)] = gabarito
 
         except Exception as e:
             report.error = str(e)
@@ -889,6 +1054,12 @@ def main():
             traceback.print_exc()
 
         reports.append(report)
+
+    # ── Generate cadernos por matéria ─────────────────────────────────────────
+    if all_questions:
+        print(f"\n{'='*60}")
+        print("Gerando cadernos por matéria...")
+        generate_by_discipline(all_questions, all_gabaritos, OUTPUT_DIR)
 
     # Generate report
     report_content = generate_report(reports)
@@ -911,6 +1082,7 @@ def main():
     print(f"\n{'='*60}")
     print(f"📊 Relatório salvo: {report_path}")
     print(f"📁 Arquivos gerados em: {OUTPUT_DIR}")
+    print(f"📁 Cadernos por matéria em: {OUTPUT_DIR / 'cadernos'}")
     print(f"📝 Total de provas: {len([r for r in reports if not r.error])}")
     print(f"📝 Total de questões: {sum(r.total_questions for r in reports)}")
 
