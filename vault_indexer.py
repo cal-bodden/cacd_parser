@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""
+Vault Indexer — Indexa notas do vault CACD para busca semântica.
+
+Percorre o vault Obsidian, quebra as notas em chunks por seção,
+gera embeddings com sentence-transformers e persiste no ChromaDB.
+
+Usage:
+    python vault_indexer.py                  # indexação incremental
+    python vault_indexer.py --reindex        # força re-indexação total
+    python vault_indexer.py --stats          # mostra estatísticas do índice
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import chromadb
+from sentence_transformers import SentenceTransformer
+
+# ─── Configuração ────────────────────────────────────────────────────────────
+
+VAULT_DIR = Path("/home/cal/Documents/CACD_Vault_2025")
+INDEX_DIR = Path.home() / ".cache" / "cacd_vault_index"
+EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+CHUNK_MAX_CHARS = 3000
+CHUNK_MIN_CHARS = 50
+
+# Mapeamento pasta do vault → disciplina canônica (mesmo nome do parser)
+FOLDER_TO_DISCIPLINE = {
+    "01 - LÍNGUA PORTUGUESA": "Língua Portuguesa",
+    "02 - LÍNGUA INGLESA": "Língua Inglesa",
+    "03 - HISTÓRIA DO BRASIL": "História do Brasil",
+    "04 - HISTÓRIA MUNDIAL": "História Mundial",
+    "05 - POLÍTICA INTERNACIONAL": "Política Internacional",
+    "06 - GEOGRAFIA": "Geografia",
+    "07 - ECONOMIA": "Economia",
+    "08 - DIREITO": "Direito",
+    "09 - IDIOMA ADICIONAL (2ª Fase)": "Idioma Adicional",
+    "10 - SIMULADOS & EXERCÍCIOS": "Simulados",
+    "11 - FLASHCARDS & MAPAS MENTAIS": "Flashcards",
+    "12 - RECURSOS ADICIONAIS": "Recursos",
+}
+
+# ─── Chunking ────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class Chunk:
+    content: str
+    source_file: str        # caminho relativo ao vault
+    section_title: str      # título da seção (## ou #)
+    discipline: str         # disciplina canônica
+    theme_path: str         # caminho temático completo (pastas intermediárias)
+    content_hash: str       # hash do conteúdo para deduplicação
+
+
+def detect_discipline(rel_path: Path) -> str:
+    """Detecta disciplina a partir da pasta raiz do arquivo no vault."""
+    parts = rel_path.parts
+    if parts:
+        top_folder = parts[0]
+        return FOLDER_TO_DISCIPLINE.get(top_folder, "Outros")
+    return "Outros"
+
+
+def build_theme_path(rel_path: Path) -> str:
+    """Constrói o caminho temático a partir das pastas intermediárias.
+
+    Ex: '03 - HISTÓRIA DO BRASIL/05 - O Segundo Reinado/5.2 - Política externa'
+    → 'História do Brasil > O Segundo Reinado > Política externa'
+    """
+    parts = []
+    for p in rel_path.parent.parts:
+        # Remove prefixos numéricos tipo "03 - ", "5.2 - "
+        clean = re.sub(r"^\d+[\.\d]*\s*-\s*", "", p).strip()
+        if clean:
+            parts.append(clean)
+    return " > ".join(parts) if parts else ""
+
+
+def clean_obsidian_syntax(text: str) -> str:
+    """Remove sintaxe específica do Obsidian que não ajuda na busca."""
+    # Remove wikilinks [[texto]] → texto, [[arquivo|texto]] → texto
+    text = re.sub(r"\[\[(?:[^\]|]*\|)?([^\]]*)\]\]", r"\1", text)
+    # Remove tags #tag
+    text = re.sub(r"(?<!\S)#\w[\w/]*", "", text)
+    # Remove frontmatter YAML
+    text = re.sub(r"^---\n.*?\n---\n?", "", text, flags=re.DOTALL)
+    # Remove callouts vazios
+    text = re.sub(r"^>\s*\[!.*?\]\s*$", "", text, flags=re.MULTILINE)
+    return text.strip()
+
+
+def split_into_sections(text: str) -> list[tuple[str, str]]:
+    """Divide texto markdown em seções por headers (# ou ##).
+
+    Retorna lista de (título_da_seção, conteúdo).
+    """
+    # Regex para headers markdown nível 1-3
+    header_pattern = re.compile(r"^(#{1,3})\s+(.+)$", re.MULTILINE)
+
+    sections = []
+    matches = list(header_pattern.finditer(text))
+
+    if not matches:
+        # Sem headers — retorna o texto inteiro como uma seção
+        return [("(sem título)", text.strip())]
+
+    # Texto antes do primeiro header
+    pre_header = text[: matches[0].start()].strip()
+    if pre_header and len(pre_header) >= CHUNK_MIN_CHARS:
+        sections.append(("(introdução)", pre_header))
+
+    for i, match in enumerate(matches):
+        title = match.group(2).strip()
+        start = match.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        body = text[start:end].strip()
+        if body and len(body) >= CHUNK_MIN_CHARS:
+            sections.append((title, body))
+
+    return sections
+
+
+def split_large_chunk(text: str, max_chars: int) -> list[str]:
+    """Subdivide chunk grande em pedaços menores por parágrafos."""
+    if len(text) <= max_chars:
+        return [text]
+
+    paragraphs = text.split("\n\n")
+    chunks = []
+    current = []
+    current_len = 0
+
+    for para in paragraphs:
+        para = para.strip()
+        if not para:
+            continue
+        if current_len + len(para) > max_chars and current:
+            chunks.append("\n\n".join(current))
+            current = []
+            current_len = 0
+        current.append(para)
+        current_len += len(para)
+
+    if current:
+        chunks.append("\n\n".join(current))
+
+    return chunks
+
+
+def chunk_file(file_path: Path, vault_dir: Path) -> list[Chunk]:
+    """Processa um arquivo .md e retorna lista de chunks."""
+    rel_path = file_path.relative_to(vault_dir)
+    discipline = detect_discipline(rel_path)
+    theme_path = build_theme_path(rel_path)
+
+    try:
+        text = file_path.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError) as e:
+        print(f"  ⚠ Erro ao ler {rel_path}: {e}")
+        return []
+
+    text = clean_obsidian_syntax(text)
+    if len(text) < CHUNK_MIN_CHARS:
+        return []
+
+    sections = split_into_sections(text)
+    chunks = []
+
+    for title, body in sections:
+        sub_chunks = split_large_chunk(body, CHUNK_MAX_CHARS)
+        for i, sub in enumerate(sub_chunks):
+            if len(sub) < CHUNK_MIN_CHARS:
+                continue
+            suffix = f" (parte {i + 1})" if len(sub_chunks) > 1 else ""
+            content_hash = hashlib.md5(sub.encode()).hexdigest()
+            chunks.append(Chunk(
+                content=sub,
+                source_file=str(rel_path),
+                section_title=f"{title}{suffix}",
+                discipline=discipline,
+                theme_path=theme_path,
+                content_hash=content_hash,
+            ))
+
+    return chunks
+
+
+# ─── Indexação ───────────────────────────────────────────────────────────────
+
+def get_chroma_client(index_dir: Path) -> chromadb.ClientAPI:
+    """Cria/abre o banco ChromaDB persistente."""
+    index_dir.mkdir(parents=True, exist_ok=True)
+    return chromadb.PersistentClient(path=str(index_dir))
+
+
+def get_or_create_collection(
+    client: chromadb.ClientAPI,
+    model: SentenceTransformer,
+) -> chromadb.Collection:
+    """Obtém ou cria a collection do vault."""
+    return client.get_or_create_collection(
+        name="vault_notes",
+        metadata={"hnsw:space": "cosine"},
+    )
+
+
+def load_file_registry(index_dir: Path) -> dict[str, float]:
+    """Carrega registro de arquivos já indexados (path → mtime)."""
+    registry_path = index_dir / "file_registry.json"
+    if registry_path.exists():
+        return json.loads(registry_path.read_text())
+    return {}
+
+
+def save_file_registry(index_dir: Path, registry: dict[str, float]):
+    """Salva registro de arquivos indexados."""
+    registry_path = index_dir / "file_registry.json"
+    registry_path.write_text(json.dumps(registry, ensure_ascii=False, indent=2))
+
+
+def index_vault(
+    vault_dir: Path = VAULT_DIR,
+    index_dir: Path = INDEX_DIR,
+    force_reindex: bool = False,
+) -> dict:
+    """Indexa (ou atualiza) o vault no ChromaDB.
+
+    Retorna estatísticas da indexação.
+    """
+    print(f"Vault: {vault_dir}")
+    print(f"Índice: {index_dir}")
+    print(f"Modelo: {EMBEDDING_MODEL}")
+    print()
+
+    # Carrega modelo de embeddings
+    print("Carregando modelo de embeddings...")
+    model = SentenceTransformer(EMBEDDING_MODEL)
+    print("Modelo carregado.")
+    print()
+
+    # Abre ChromaDB
+    client = get_chroma_client(index_dir)
+
+    if force_reindex:
+        # Apaga collection existente
+        try:
+            client.delete_collection("vault_notes")
+            print("Índice anterior removido.")
+        except ValueError:
+            pass
+
+    collection = get_or_create_collection(client, model)
+
+    # Registro de arquivos para indexação incremental
+    registry = {} if force_reindex else load_file_registry(index_dir)
+
+    # Descobre todos os .md no vault
+    md_files = sorted(vault_dir.rglob("*.md"))
+    # Ignora arquivos dentro de .obsidian
+    md_files = [f for f in md_files if ".obsidian" not in f.parts]
+
+    print(f"Arquivos .md encontrados: {len(md_files)}")
+
+    stats = {
+        "files_total": len(md_files),
+        "files_indexed": 0,
+        "files_skipped": 0,
+        "chunks_added": 0,
+        "chunks_removed": 0,
+    }
+
+    # Identifica arquivos que precisam ser (re)indexados
+    files_to_index = []
+    for f in md_files:
+        rel = str(f.relative_to(vault_dir))
+        mtime = f.stat().st_mtime
+        if rel in registry and registry[rel] == mtime:
+            stats["files_skipped"] += 1
+            continue
+        files_to_index.append((f, rel, mtime))
+
+    # Identifica arquivos removidos do vault
+    current_files = {str(f.relative_to(vault_dir)) for f in md_files}
+    removed_files = set(registry.keys()) - current_files
+    if removed_files:
+        for rel in removed_files:
+            # Remove chunks do arquivo deletado
+            existing = collection.get(where={"source_file": rel})
+            if existing["ids"]:
+                collection.delete(ids=existing["ids"])
+                stats["chunks_removed"] += len(existing["ids"])
+            del registry[rel]
+        print(f"Arquivos removidos do vault: {len(removed_files)} "
+              f"({stats['chunks_removed']} chunks removidos)")
+
+    if not files_to_index:
+        print("Nenhum arquivo novo ou modificado. Índice está atualizado.")
+        save_file_registry(index_dir, registry)
+        return stats
+
+    print(f"Arquivos para indexar: {len(files_to_index)}")
+    print()
+
+    # Processa arquivos
+    batch_size = 64
+    pending_ids = []
+    pending_docs = []
+    pending_embeds = []
+    pending_metas = []
+
+    for i, (file_path, rel, mtime) in enumerate(files_to_index, 1):
+        # Remove chunks antigos deste arquivo (re-indexação)
+        existing = collection.get(where={"source_file": rel})
+        if existing["ids"]:
+            collection.delete(ids=existing["ids"])
+            stats["chunks_removed"] += len(existing["ids"])
+
+        chunks = chunk_file(file_path, vault_dir)
+        if not chunks:
+            registry[rel] = mtime
+            continue
+
+        # Gera embeddings para os chunks deste arquivo
+        texts = [c.content for c in chunks]
+        embeddings = model.encode(texts, show_progress_bar=False).tolist()
+
+        for j, (chunk, emb) in enumerate(zip(chunks, embeddings)):
+            doc_id = f"{chunk.content_hash}_{j}"
+            pending_ids.append(doc_id)
+            pending_docs.append(chunk.content)
+            pending_embeds.append(emb)
+            pending_metas.append({
+                "source_file": chunk.source_file,
+                "section_title": chunk.section_title,
+                "discipline": chunk.discipline,
+                "theme_path": chunk.theme_path,
+            })
+
+        # Flush em batches
+        if len(pending_ids) >= batch_size:
+            collection.add(
+                ids=pending_ids,
+                documents=pending_docs,
+                embeddings=pending_embeds,
+                metadatas=pending_metas,
+            )
+            stats["chunks_added"] += len(pending_ids)
+            pending_ids, pending_docs, pending_embeds, pending_metas = [], [], [], []
+
+        registry[rel] = mtime
+        stats["files_indexed"] += 1
+
+        if i % 50 == 0 or i == len(files_to_index):
+            print(f"  [{i}/{len(files_to_index)}] {rel}")
+
+    # Flush restante
+    if pending_ids:
+        collection.add(
+            ids=pending_ids,
+            documents=pending_docs,
+            embeddings=pending_embeds,
+            metadatas=pending_metas,
+        )
+        stats["chunks_added"] += len(pending_ids)
+
+    save_file_registry(index_dir, registry)
+
+    print()
+    print(f"Indexação concluída:")
+    print(f"  Arquivos indexados: {stats['files_indexed']}")
+    print(f"  Arquivos inalterados: {stats['files_skipped']}")
+    print(f"  Chunks adicionados: {stats['chunks_added']}")
+    print(f"  Chunks removidos: {stats['chunks_removed']}")
+    print(f"  Total no índice: {collection.count()}")
+
+    return stats
+
+
+def show_stats(index_dir: Path = INDEX_DIR):
+    """Mostra estatísticas do índice existente."""
+    if not index_dir.exists():
+        print("Índice não encontrado. Execute a indexação primeiro.")
+        return
+
+    client = get_chroma_client(index_dir)
+    try:
+        collection = client.get_collection("vault_notes")
+    except ValueError:
+        print("Collection não encontrada. Execute a indexação primeiro.")
+        return
+
+    total = collection.count()
+    print(f"Total de chunks no índice: {total}")
+
+    if total == 0:
+        return
+
+    # Conta por disciplina
+    registry = load_file_registry(index_dir)
+    print(f"Arquivos indexados: {len(registry)}")
+    print()
+
+    # Busca todos os metadados para estatísticas
+    all_data = collection.get(include=["metadatas"])
+    disc_counts: dict[str, int] = {}
+    for meta in all_data["metadatas"]:
+        disc = meta.get("discipline", "Outros")
+        disc_counts[disc] = disc_counts.get(disc, 0) + 1
+
+    print("Chunks por disciplina:")
+    for disc, count in sorted(disc_counts.items(), key=lambda x: -x[1]):
+        print(f"  {disc}: {count}")
+
+
+# ─── CLI ─────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Indexa vault CACD para busca semântica."
+    )
+    parser.add_argument(
+        "--reindex", action="store_true",
+        help="Força re-indexação completa (apaga índice anterior)",
+    )
+    parser.add_argument(
+        "--stats", action="store_true",
+        help="Mostra estatísticas do índice",
+    )
+    parser.add_argument(
+        "--vault-dir", type=Path, default=VAULT_DIR,
+        help=f"Diretório do vault (padrão: {VAULT_DIR})",
+    )
+    parser.add_argument(
+        "--index-dir", type=Path, default=INDEX_DIR,
+        help=f"Diretório do índice (padrão: {INDEX_DIR})",
+    )
+    args = parser.parse_args()
+
+    if args.stats:
+        show_stats(args.index_dir)
+        return
+
+    start = time.time()
+    index_vault(
+        vault_dir=args.vault_dir,
+        index_dir=args.index_dir,
+        force_reindex=args.reindex,
+    )
+    elapsed = time.time() - start
+    print(f"\nTempo total: {elapsed:.1f}s")
+
+
+if __name__ == "__main__":
+    main()
